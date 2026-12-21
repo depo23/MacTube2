@@ -18,7 +18,7 @@ struct ContentView: View {
     @AppStorage(Pref.theme) private var theme = Theme.system
     @AppStorage(Pref.webInspector) private var webInspector = false
 
-    static let supportURL = URL(string: "https://ko-fi.com/zenmode")!
+    static let supportURL = URL(string: "https://ko-fi.com/zenmode/tip")!
 
     init(url: URL) {
         _browser = StateObject(wrappedValue: Browser(url: url))
@@ -41,6 +41,14 @@ struct ContentView: View {
                         Label("Forward", systemImage: "chevron.right")
                     }
                     .help("Forward")
+                }
+
+                ToolbarItem(placement: .primaryAction) {
+                    Button { browser.downloadCurrentVideo() } label: {
+                        Label("Download", systemImage: "arrow.down.circle")
+                    }
+                    .help("Download video")
+                    .disabled(!browser.canDownload)
                 }
 
                 ToolbarItem(placement: .primaryAction) {
@@ -97,13 +105,15 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }()
     @Published var title = ""
     var openTab: ((URL) -> Void)?
+    @Published var canDownload = false
     private var titleObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
 
     init(url: URL) {
         super.init()
         setTheme(Theme(rawValue: UserDefaults.standard.string(forKey: Pref.theme) ?? "") ?? .system)
         apply()
-        webView.configuration.userContentController.add(ScriptMessages(), name: "mt2")
+        webView.configuration.userContentController.add(ScriptMessages(download: { [weak self] in self?.downloadCurrentVideo() }), name: "mt2")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         setInspectable(UserDefaults.standard.bool(forKey: Pref.webInspector))
@@ -114,6 +124,12 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 self?.title = title
                 // Window title stays "MacTube 2"; tabs show the page so they can be told apart.
                 webView.window?.tab.title = title.isEmpty ? "MacTube 2" : title
+            }
+        }
+        urlObservation = webView.observe(\.url) { [weak self] webView, _ in
+            let canDownload = Self.isVideoURL(webView.url)
+            DispatchQueue.main.async {
+                self?.canDownload = canDownload
             }
         }
         // Load once the ad rules are in place so the first page is covered too.
@@ -136,6 +152,68 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard webView.responds(to: selector),
               let inspector = webView.perform(selector)?.takeUnretainedValue() as? NSObject else { return }
         _ = inspector.perform(NSSelectorFromString("show"))
+    }
+
+    private static func isVideoURL(_ url: URL?) -> Bool {
+        guard let url, let host = url.host?.lowercased(), host.hasSuffix("youtube.com") else { return false }
+        if url.path == "/watch" {
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "v" }) == true
+        }
+        if url.path.hasPrefix("/shorts/") { return url.pathComponents.count > 2 }
+        return false
+    }
+
+    func downloadCurrentVideo() {
+        guard let url = webView.url, Self.isVideoURL(url) else { return }
+
+        var clean = url
+        if url.path == "/watch",
+           let v = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "v" })?.value {
+            clean = URL(string: "https://www.youtube.com/watch?v=\(v)") ?? url
+        } else if url.path.hasPrefix("/shorts/"), let id = url.pathComponents.dropFirst(2).first {
+            clean = URL(string: "https://www.youtube.com/watch?v=\(id)") ?? url
+        }
+
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path
+            ?? (NSHomeDirectory() + "/Downloads")
+        let candidates = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"]
+        let ytdlp = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+
+        guard let ytdlp else {
+            NSWorkspace.shared.open(clean)
+            let alert = NSAlert()
+            alert.messageText = "yt-dlp not found"
+            alert.informativeText = "Install yt-dlp to download videos:\n\nbrew install yt-dlp\n\nThe video URL was opened in your browser."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            return
+        }
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: ytdlp)
+        task.arguments = [
+            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "-o", "\(downloads)/%(title)s [%(id)s].%(ext)s",
+            clean.absoluteString
+        ]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+
+        do {
+            try task.run()
+            let alert = NSAlert()
+            alert.messageText = "Download started"
+            alert.informativeText = "Saving to Downloads."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Download failed"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
     }
 
     func setTheme(_ theme: Theme) {
@@ -242,10 +320,19 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
 /// Messages from the page script. `{block: "@handle"}`: the Block button under a video was pressed.
 final class ScriptMessages: NSObject, WKScriptMessageHandler {
+    let download: () -> Void
+    init(download: @escaping () -> Void) { self.download = download }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.host.hasSuffix("youtube.com"),
-              let body = message.body as? [String: Any], let channel = body["block"] as? String else { return }
-        Blocklist.add(channel)
+              let body = message.body as? [String: Any] else { return }
+        if let channel = body["block"] as? String {
+            Blocklist.add(channel)
+            return
+        }
+        if body["type"] as? String == "download" {
+            DispatchQueue.main.async { self.download() }
+        }
     }
 }
 
@@ -596,6 +683,9 @@ enum FilterScript {
       button(isShort ? 'Next Short' : 'Go back', () => {
         const next = document.querySelector('#navigation-button-down button');
         if (isShort && next) next.click(); else history.back();
+      }),
+      button('Download', () => {
+        window.webkit?.messageHandlers?.mt2?.postMessage({ type: 'download', id });
       }),
       button('Watch anyway', () => {
         allowed.add(id);
