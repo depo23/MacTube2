@@ -7,6 +7,7 @@
 
 import SwiftUI
 import WebKit
+import AppKit
 
 struct ContentView: View {
     @Environment(\.colorScheme) var colorScheme
@@ -38,6 +39,14 @@ struct ContentView: View {
                 }
 
                 ToolbarItem(placement: .primaryAction) {
+                    Button { browser.downloadCurrentVideo() } label: {
+                        Label("Download", systemImage: "arrow.down.circle")
+                    }
+                    .help("Download video")
+                    .disabled(!browser.canDownload)
+                }
+
+                ToolbarItem(placement: .primaryAction) {
                     Button { browser.webView.reload() } label: {
                         Label("Reload", systemImage: "arrow.clockwise")
                     }
@@ -63,11 +72,14 @@ struct ContentView: View {
 }
 
 /// Owns the web view so it survives SwiftUI re-renders (settings changes).
-final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     let webView = WKWebView()
     @Published var title = ""
+    @Published var canDownload = false
     var openTab: ((URL) -> Void)?
     private var titleObservation: NSKeyValueObservation?
+    private var urlObservation: NSKeyValueObservation?
+    private var closeObserver: NSObjectProtocol?
 
     init(url: URL) {
         super.init()
@@ -76,6 +88,7 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
               showAI: defaults.object(forKey: Pref.showAI) as? Bool ?? true)
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.configuration.userContentController.add(self, name: "mt2")
         if #available(macOS 13.3, *) { webView.isInspectable = true }
         titleObservation = webView.observe(\.title) { [weak self] webView, _ in
             var title = webView.title ?? ""
@@ -86,7 +99,27 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 webView.window?.tab.title = title.isEmpty ? "MacTube 2" : title
             }
         }
+        urlObservation = webView.observe(\.url) { [weak self] webView, _ in
+            let canDownload = Self.isVideoURL(webView.url)
+            DispatchQueue.main.async {
+                self?.canDownload = canDownload
+            }
+        }
+        // SwiftUI can keep a closed window's view alive, so tear the page down ourselves
+        // when its window (or tab) closes — otherwise the video keeps playing unseen.
+        closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self, let window = note.object as? NSWindow, window === self.webView.window else { return }
+            self.webView.stopLoading()
+            self.webView.loadHTMLString("", baseURL: nil)
+        }
         webView.load(URLRequest(url: url))
+    }
+
+    deinit {
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "mt2")
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
     }
 
     /// Re-installs the filter script with current settings (for future page loads)
@@ -149,6 +182,75 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = action.request.url { _ = route(url, newTab: true) }
         return nil
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any], body["type"] as? String == "download" else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.downloadCurrentVideo()
+        }
+    }
+
+    private static func isVideoURL(_ url: URL?) -> Bool {
+        guard let url, let host = url.host?.lowercased(), host.hasSuffix("youtube.com") else { return false }
+        if url.path == "/watch" {
+            return URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "v" }) == true
+        }
+        if url.path.hasPrefix("/shorts/") { return url.pathComponents.count > 2 }
+        return false
+    }
+
+    func downloadCurrentVideo() {
+        guard let url = webView.url, Self.isVideoURL(url) else { return }
+
+        var clean = url
+        if url.path == "/watch",
+           let v = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "v" })?.value {
+            clean = URL(string: "https://www.youtube.com/watch?v=\(v)") ?? url
+        } else if url.path.hasPrefix("/shorts/"), let id = url.pathComponents.dropFirst(2).first {
+            clean = URL(string: "https://www.youtube.com/watch?v=\(id)") ?? url
+        }
+
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path
+            ?? (NSHomeDirectory() + "/Downloads")
+        let candidates = ["/opt/homebrew/bin/yt-dlp", "/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"]
+        let ytdlp = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+
+        guard let ytdlp else {
+            NSWorkspace.shared.open(clean)
+            let alert = NSAlert()
+            alert.messageText = "yt-dlp not found"
+            alert.informativeText = "Install yt-dlp to download videos:\n\nbrew install yt-dlp\n\nThe video URL was opened in your browser."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            return
+        }
+
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: ytdlp)
+        task.arguments = [
+            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "-o", "\(downloads)/%(title)s [%(id)s].%(ext)s",
+            clean.absoluteString
+        ]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+
+        do {
+            try task.run()
+            let alert = NSAlert()
+            alert.messageText = "Download started"
+            alert.informativeText = "Saving to Downloads."
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Download failed"
+            alert.informativeText = error.localizedDescription
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+        }
     }
 }
 
@@ -264,6 +366,9 @@ enum FilterScript {
       button(isShort ? 'Next Short' : 'Go back', () => {
         const next = document.querySelector('#navigation-button-down button');
         if (isShort && next) next.click(); else history.back();
+      }),
+      button('Download', () => {
+        window.webkit?.messageHandlers?.mt2?.postMessage({ type: 'download', id });
       }),
       button('Watch anyway', () => {
         allowed.add(id);
