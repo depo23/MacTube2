@@ -181,14 +181,24 @@ final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             return
         }
 
+        let ffmpeg = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"]
+            .first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+
         let task = Process()
         task.executableURL = URL(fileURLWithPath: ytdlp)
-        task.arguments = [
+        var args = [
             "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
             "--merge-output-format", "mp4",
+        ]
+        if let ffmpeg {
+            args += ["--ffmpeg-location", URL(fileURLWithPath: ffmpeg).deletingLastPathComponent().path]
+        }
+        args += [
             "-o", "\(downloads)/%(title)s [%(id)s].%(ext)s",
+            "--no-part",
             clean.absoluteString
         ]
+        task.arguments = args
         task.standardOutput = FileHandle.nullDevice
         task.standardError = FileHandle.nullDevice
 
