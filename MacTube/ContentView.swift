@@ -619,12 +619,12 @@ enum FilterScript {
   style.textContent = SHORTS_SELECTORS.map(s => `html[mt2-hide-shorts] ${s} { display: none !important; }`).join('\n') + `
     html[mt2-hide-ai] .mt2-ai { display: none !important; }
     .mt2-blocked { display: none !important; }
-    #mt2-block-channel { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 36px;
+    #mt2-block-channel, #mt2-download { display: inline-flex; align-items: center; gap: 6px; flex: none; height: 36px;
       margin-left: 8px; padding: 0 16px 0 12px; border: 0; border-radius: 18px; cursor: pointer;
       font: 500 14px Roboto, Arial, sans-serif; color: var(--yt-spec-text-primary, #0f0f0f);
       background: var(--yt-spec-badge-chip-background, rgba(0,0,0,.05)); }
-    #mt2-block-channel:hover { background: var(--yt-spec-button-chip-background-hover, rgba(0,0,0,.1)); }
-    #mt2-block-channel svg { width: 22px; height: 22px; fill: currentColor; }
+    #mt2-block-channel:hover, #mt2-download:hover { background: var(--yt-spec-button-chip-background-hover, rgba(0,0,0,.1)); }
+    #mt2-block-channel svg, #mt2-download svg { width: 22px; height: 22px; fill: currentColor; }
     #mt2-block { position: fixed; inset: 0; z-index: 2147483647; display: flex; flex-direction: column;
       align-items: center; justify-content: center; gap: 20px; background: rgba(15,15,15,.97);
       color: #fff; font: 16px -apple-system, BlinkMacSystemFont, sans-serif; }
@@ -745,6 +745,32 @@ enum FilterScript {
     if (channel && blocked.has(channel)) block(id, 'Hidden by MacTube 2 — you blocked this channel.');
   }
 
+  // A "Download" button next to Like / Share / Save. YouTube re-renders that row, so it's re-added as needed.
+  function addDownloadButton() {
+    if (location.pathname !== '/watch' || document.getElementById('mt2-download')) return;
+    const menu = document.querySelector('ytd-watch-metadata #actions ytd-menu-renderer');
+    if (!menu) return;
+    const b = document.createElement('button');
+    b.id = 'mt2-download';
+    b.title = 'Download this video (MacTube 2)';
+    const NS = 'http://www.w3.org/2000/svg';
+    const icon = document.createElementNS(NS, 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', 'M12 16l4-5h-3V4h-2v7H8l4 5zm-7 2v2h14v-2H5z');
+    icon.appendChild(path);
+    const label = document.createElement('span');
+    label.textContent = 'Download';
+    b.append(icon, label);
+    b.addEventListener('click', () => {
+      window.webkit?.messageHandlers?.mt2?.postMessage({ type: 'download', id: videoId() });
+    });
+    const container = menu.querySelector('#top-level-buttons-computed') || menu;
+    const blockBtn = document.getElementById('mt2-block-channel');
+    if (blockBtn) container.insertBefore(b, blockBtn);
+    else container.appendChild(b);
+  }
+
   // A "Block" button next to Like / Share / Save. YouTube re-renders that row, so it's re-added as needed.
   function addBlockButton() {
     if (location.pathname !== '/watch' || document.getElementById('mt2-block-channel')) return;
@@ -778,6 +804,7 @@ enum FilterScript {
     if (location.href !== lastUrl) { lastUrl = location.href; onUrlChange(); }
     scan();
     checkChannel();
+    addDownloadButton();
     addBlockButton();
   }, 400);
 
