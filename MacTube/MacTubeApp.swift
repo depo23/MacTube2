@@ -166,6 +166,7 @@ final class Updater: ObservableObject {
     let currentBuild = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
     let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
     private let api = URL(string: "https://api.github.com/repos/depo23/MacTube2/releases/latest")!
+    private let feed = URL(string: "https://github.com/depo23/MacTube2/releases.atom")!
     private var timer: Timer?
 
     private init() {
@@ -175,20 +176,48 @@ final class Updater: ObservableObject {
     }
 
     func check(manual: Bool = false) {
-        URLSession.shared.dataTask(with: api) { [weak self] data, _, _ in
-            guard let self = self else { return }
+        fetch(api) { [weak self] data in
+            guard let self else { return }
             let release = data.flatMap(Updater.parse)
-            DispatchQueue.main.async {
-                if let release = release, release.build > self.currentBuild {
-                    self.available = release
-                } else if manual {
-                    let alert = NSAlert()
-                    alert.messageText = release == nil ? "Couldn't check for updates" : "MacTube 2 is up to date"
-                    alert.informativeText = release == nil ? "Check your connection and try again." : "You have the latest version (\(self.currentVersion))."
-                    alert.runModal()
+            if let release, release.build > self.currentBuild {
+                DispatchQueue.main.async { self.available = release }
+                return
+            }
+            if release != nil {
+                if manual { DispatchQueue.main.async { self.showUpToDate() } }
+                return
+            }
+            self.fetch(self.feed) { data in
+                let rel = data.flatMap(Updater.parseAtom)
+                DispatchQueue.main.async {
+                    if let rel, rel.build > self.currentBuild {
+                        self.available = rel
+                    } else if manual {
+                        let alert = NSAlert()
+                        alert.messageText = rel == nil ? "Couldn't check for updates" : "MacTube 2 is up to date"
+                        alert.informativeText = rel == nil ? "Check your connection and try again." : "You have the latest version (\(self.currentVersion))."
+                        alert.runModal()
+                    }
                 }
             }
+        }
+    }
+
+    private func fetch(_ url: URL, done: @escaping (Data?) -> Void) {
+        var req = URLRequest(url: url)
+        req.setValue("MacTube2/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("application/vnd.github+json, application/atom+xml, */*", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: req) { data, response, _ in
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            done((200...299).contains(status) ? data : nil)
         }.resume()
+    }
+
+    private func showUpToDate() {
+        let alert = NSAlert()
+        alert.messageText = "MacTube 2 is up to date"
+        alert.informativeText = "You have the latest version (\(currentVersion))."
+        alert.runModal()
     }
 
     /// Releases are compared by CI build number ("Build 12" in the notes, always increasing);
@@ -205,6 +234,27 @@ final class Updater: ObservableObject {
         let tag = json["tag_name"] as? String ?? ""
         let version = tag.range(of: #"^v\d+(\.\d+)+$"#, options: .regularExpression).map { _ in String(tag.dropFirst()) }
         return Release(build: build, version: version, url: dmg.flatMap(URL.init(string:)) ?? page)
+    }
+
+    /// Fallback when GitHub API is rate-limited/unavailable: parse releases Atom feed.
+    private static func parseAtom(_ data: Data) -> Release? {
+        guard let xml = String(data: data, encoding: .utf8),
+              let entryStart = xml.range(of: "<entry>") else { return nil }
+        let chunk = String(xml[entryStart.lowerBound...]).components(separatedBy: "</entry>").first ?? ""
+        guard let linkRange = chunk.range(of: #"href="([^"]+/releases/tag/[^"]+)""#, options: .regularExpression) else { return nil }
+        let link = String(chunk[linkRange]).replacingOccurrences(of: #"^href=""#, with: "", options: .regularExpression).dropLast()
+        guard let page = URL(string: String(link)) else { return nil }
+        let text = chunk
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+        guard let bRange = text.range(of: #"[Bb]uild[- ](\d+)"#, options: .regularExpression) else { return nil }
+        let build = Int(text[bRange].filter(\.isNumber)) ?? 0
+        guard build > 0 else { return nil }
+        let tag = page.lastPathComponent
+        let version = tag.range(of: #"^v\d+(\.\d+)+$"#, options: .regularExpression).map { _ in String(tag.dropFirst()) }
+        let dmg = URL(string: "https://github.com/depo23/MacTube2/releases/download/\(tag)/MacTube2.dmg") ?? page
+        return Release(build: build, version: version, url: dmg)
     }
 }
 
