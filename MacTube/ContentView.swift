@@ -44,14 +44,6 @@ struct ContentView: View {
                 }
 
                 ToolbarItem(placement: .primaryAction) {
-                    Button { browser.downloadCurrentVideo() } label: {
-                        Label("Download", systemImage: "arrow.down.circle")
-                    }
-                    .help("Download video")
-                    .disabled(!browser.canDownload)
-                }
-
-                ToolbarItem(placement: .primaryAction) {
                     Button { browser.webView.reload() } label: {
                         Label("Reload", systemImage: "arrow.clockwise")
                     }
